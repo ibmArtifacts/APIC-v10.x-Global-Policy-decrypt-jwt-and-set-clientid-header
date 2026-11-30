@@ -1,0 +1,394 @@
+global-policy: 1.0.0
+info:
+  name: decryptjwt-verifysign-set-clientid-header-withEntra-global-policy
+  title: decryptjwt-verifysign-set-clientid-header-withEntra-global-policy
+  version: 1.0.0
+  mode: full-custom
+gateways:
+  - datapower-api-gateway
+assembly:
+  execute:
+    - cors:
+        version: 2.0.0
+        title: cors-in-preflow
+    - gatewayscript:
+        version: 2.0.0
+        title: gatewayscript
+        source: |
+          /**
+          * decryptjwt-verifysign-set-clientid-header.js
+          * DataPower API Gateway - api-native-code
+          *
+          * - If the Authorization header is present and populated, extract the client_id
+          *   claim from the token, and set it as the client_id message request
+          *   (request.headers.client_id) -- this is only available in a pre-processing 
+          *   global policy, otherwise the request.headers is a read-only context.
+          *
+          * - Supports two token types:
+          *   - JWE — decrypts using DataPower Crypto Key object, then parses/processes claims.
+          *   - JWS (Signed JWT, RS256) — verifies signature using DataPower Crypto 
+          *       Certificate object, validates expiration/time and optional claims.
+          *
+          * - If the "iss" claim of the JWS (the token itself, or the inner token of a
+          *   decrypted JWE) contains "microsoft" or "windows" (case-insensitive), the raw
+          *   token (no "Bearer " prefix) is set to entra.jwt.raw and the header "kid"
+          *   (if present) to entra.jwt.kid, for downstream validation. The "appid" claim
+          *   is set as request.headers.client_id (rejected with 401 if appid is missing).
+          *
+          * - If there is no Authorization header, rejects the request.
+          */
+
+          var jose = require('jose');
+          var jwt = require('jwt');
+
+          // ── Configuration ────────────────────────────────────────────────────────────
+
+          // Name of the DataPower Crypto Key object used to decrypt JWE tokens.
+          var JWE_DECRYPT_KEY = 'crypto_key_wf_jwtdecrypt';
+
+          // Name of the DataPower Crypto Certificate object used to verify JWS signatures.
+          var JWS_SIGN_VERIFY_CERT = 'crypto_cert_wf_jwtsigverify';
+
+          // ── Optional Claim Validation Configuration ──────────────────────────────────
+          // Set these to non-empty strings to enforce validation, or leave empty/null to skip.
+          var EXPECTED_ISSUER = '';                 // e.g., 'https://auth.example.com/issuer'
+          var EXPECTED_AUDIENCE = '';               // e.g., 'audience' (supports single string or array)
+
+          // ─────────────────────────────────────────────────────────────────────────────
+
+          // Guard: reject if Authorization header is absent or blank.
+          var authHeader = context.request.header.get('Authorization') || '';
+
+          if (!authHeader.trim()) {
+            console.log('**** Custom-global-policy-logging: Authorization header is missing or blank');
+            setUnauthorizedResponse('MissingAuthHeaderError', 'Authorization header is missing or empty.');
+            return;
+          }
+
+          // Strip "Bearer " prefix if present.
+          var token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
+
+          // Parse the token to determine its type.
+          var parsedToken;
+
+          try {
+            parsedToken = jose.parse(token);
+            console.debug('**** Custom-global-policy-logging: parsedToken type identified successfully: [ ' + JSON.stringify(token) + ' ]');
+          } catch (e) {
+            console.log('**** Custom-global-policy-logging: token issue — jose.parse failed (token is invalid or malformed): [ ' + e + ' ]');
+            setUnauthorizedResponse('InvalidTokenError', 'The Authorization token is invalid or malformed.');
+            return;
+          }
+
+          if (jose.isJWEObject(parsedToken)) {
+            // ── JWE path ────────────────────────────────────────────────────────────
+            console.log('**** Custom-global-policy-logging: Token type: [ JWE ]');
+
+            parsedToken._key = JWE_DECRYPT_KEY;
+
+            jose.createJWEDecrypter(parsedToken, 'utf8', function(err) {
+              if (err) console.log('**** Custom-global-policy-logging: JWE constructor call-back err: [ ' + err + ' ]');
+            }).decrypt(function(err, plaintextBuffer) {
+              if (err) {
+                console.log('**** Custom-global-policy-logging: JWE decrypt err: [ ' + err + ' ]');
+                setUnauthorizedResponse('TokenDecryptError', 'Failed to decrypt JWE token');
+                return;
+              }
+
+              var decryptedContent = Buffer.isBuffer(plaintextBuffer) ? plaintextBuffer.toString('utf8') : String(plaintextBuffer);
+              console.debug('**** Custom-global-policy-logging: JWE decrypted successfully');
+
+              // Process the decrypted payload claims directly
+              processTokenPayload(decryptedContent);
+            });
+
+          } else if (jose.isJWSObject(parsedToken)) {
+            // ── JWS path ─────────────────────────────────────────────────────────────
+            console.log('**** Custom-global-policy-logging: Token type: [ JWS ]');
+
+            if (bypassIfMicrosoftIssuer(token)) return;
+
+            try {
+              var decoder = new jwt.Decoder(token);
+              decoder.addOperation('verify', JWS_SIGN_VERIFY_CERT);
+              
+              decoder.decode(function(err, verifiedClaims) {
+                if (err) {
+                  console.log('**** Custom-global-policy-logging: JWS verify err: [ ' + err + ' ]');
+                  setUnauthorizedResponse('TokenVerifyError', 'Failed to verify JWS signature: ' + err);
+                  return;
+                }
+
+                console.debug('**** Custom-global-policy-logging: JWS signature verified successfully');
+                
+                // Process the verified claims object directly
+                processTokenPayloadObj(verifiedClaims);
+              });
+            } catch (e) {
+              console.log('**** Custom-global-policy-logging: JWS decoder setup error: [ ' + e + ' ]');
+              setUnauthorizedResponse('DecoderSetupError', 'Failed to initialize JWT decoder.');
+            }
+
+          } else {
+            console.log('**** Custom-global-policy-logging: token issue — unknown token type (not JWE or JWS)');
+            setUnauthorizedResponse('UnsupportedTokenError', 'The Authorization token is invalid or unsupported.');
+          }
+
+
+          /**
+          * Returns the decoded JSON of one segment (0 = header, 1 = payload) of a compact JWS
+          * string, or null if it cannot be parsed.
+          */
+          function decodeJwsSegment(compactJws, index) {
+            try {
+              var parts = compactJws.trim().split('.');
+              if (parts.length < 2) return null;
+              var b64 = parts[index].replace(/-/g, '+').replace(/_/g, '/');
+              return JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+            } catch (e) {
+              return null;
+            }
+          }
+
+          /**
+          * If the (inner) token's "iss" claim contains "microsoft" or "windows" (case-insensitive),
+          * sets request.headers.client_id from the "appid" claim and hands the raw token and kid
+          * (if present) off via context variables. Returns true if the token was handled here
+          * (processed, or rejected because appid is missing).
+          */
+          function bypassIfMicrosoftIssuer(rawToken) {
+            var payload = decodeJwsSegment(rawToken, 1);
+            if (!payload || typeof payload.iss !== 'string' || !/microsoft|windows/i.test(payload.iss)) return false;
+
+            if (!payload.appid) {
+              console.log('**** Custom-global-policy-logging: token issue — appid claim is missing from Microsoft/Windows token payload ****');
+              setUnauthorizedResponse('ClientIdMissingError', 'appid claim not present in token');
+              return true;
+            }
+
+            var header = decodeJwsSegment(rawToken, 0) || {};
+
+            context.set('request.headers.client_id', payload.appid);
+            context.set('entra.jwt.raw', rawToken.trim());
+            if (header.kid) context.set('entra.jwt.kid', header.kid);
+            console.log('**** Custom-global-policy-logging: Microsoft/Windows issuer found — entra.jwt.raw' + (header.kid ? ' and entra.jwt.kid' : '') + ' set');
+            console.log('**** Custom-global-policy-logging: request.headers.client_id set successfully from appid [set debug log to see client_id] ');
+            console.debug('**** Custom-global-policy-logging: iss: ' + payload.iss + ', entra.jwt.kid: ' + header.kid);
+            console.debug('**** Custom-global-policy-logging: clientid: ' + payload.appid);
+            return true;
+          }
+
+          /**
+          * Parses token payload string (for JWE decrypted payloads) and processes claims.
+          */
+          function processTokenPayload(input) {
+            if (bypassIfMicrosoftIssuer(input)) return;
+
+            var claims;
+            try {
+              var parts = input.split('.');
+              if (parts.length >= 2) {
+                // Compact JWS/JWT payload segment — base64url-decode (index 1).
+                var payloadJson = Buffer.from(parts[1], 'base64').toString('utf8');
+                claims = JSON.parse(payloadJson);
+              } else {
+                claims = JSON.parse(input);
+              }
+            } catch (e) {
+              console.log('**** Custom-global-policy-logging: token issue — failed to parse token payload claims: ' + e);
+              context.set('jwt.errorMessage', 'Failed to parse token payload');
+              context.reject('TokenParseError', 'Failed to parse token payload');
+              context.message.statusCode = '400 Bad Request';
+              return;
+            }
+
+            processTokenPayloadObj(claims);
+          }
+
+
+
+
+          /**
+          * Validates expiration, optional claims, extracts the client_id, and sets it on the request header.
+          */
+          function processTokenPayloadObj(claims) {
+            console.log('****decoded.claims: ' + JSON.stringify(claims));
+            context.set('decoded.claims', claims);
+
+            // 1. Validate Expiration (exp)
+            var currentTime = Math.floor(Date.now() / 1000);
+            if (claims.exp && currentTime >= claims.exp) {
+              console.log('**** Custom-global-policy-logging: token issue — token has expired (exp: ' + claims.exp + ', current: ' + currentTime + ')');
+              setUnauthorizedResponse('TokenExpiredError', 'Token has expired.');
+              return;
+            }
+
+            // 2. Validate Not Before (nbf)
+            if (claims.nbf && currentTime < claims.nbf) {
+              console.log('**** Custom-global-policy-logging: token issue — token not yet active (nbf: ' + claims.nbf + ', current: ' + currentTime + ')');
+              setUnauthorizedResponse('TokenNotActiveError', 'Token is not yet active.');
+              return;
+            }
+
+            // 3. Optional Issuer (iss) Validation
+            if (EXPECTED_ISSUER && claims.iss !== EXPECTED_ISSUER) {
+              console.log('**** Custom-global-policy-logging: token issue — invalid issuer. Expected: ' + EXPECTED_ISSUER + ', Found: ' + claims.iss);
+              setUnauthorizedResponse('InvalidIssuerError', 'Invalid token issuer.');
+              return;
+            }
+
+            // 4. Optional Audience (aud) Validation (Supports string or array)
+            if (EXPECTED_AUDIENCE) {
+              var audValid = false;
+              if (typeof claims.aud === 'string') {
+                audValid = (claims.aud === EXPECTED_AUDIENCE);
+              } else if (Array.isArray(claims.aud)) {
+                audValid = claims.aud.indexOf(EXPECTED_AUDIENCE) !== -1;
+              }
+              if (!audValid) {
+                console.log('**** Custom-global-policy-logging: token issue — invalid audience.');
+                setUnauthorizedResponse('InvalidAudienceError', 'Invalid token audience.');
+                return;
+              }
+            }
+
+            // 5. Extract and set client_id
+            var clientId = claims.client_id;
+            if (!clientId) {
+              console.log('**** Custom-global-policy-logging: token issue — client_id claim is missing from token payload ****');
+              context.set('jwt.errorMessage', 'client_id claim not present in token');
+              context.reject('ClientIdMissingError', 'client_id claim not present in token');
+              context.message.statusCode = '401 Bad Request';
+              return;
+            }
+
+            context.set('request.headers.client_id', clientId);
+            console.log('**** Custom-global-policy-logging: request.headers.client_id set successfully [set debug log to see client_id] ');
+            console.debug('**** Custom-global-policy-logging: clientid: ' + clientId);
+          }
+
+          /**
+          * Helper function to send standardized 401 Unauthorized responses and reject the transaction.
+          */
+          function setUnauthorizedResponse(errorCode, description) {
+            context.set('jwt.errorMessage', description);
+            context.message.body.write(JSON.stringify({ error: 'invalid_token', error_description: description }));
+            context.message.header.set('Content-Type', 'application/json');
+            context.message.statusCode = '401 Unauthorized';
+            context.reject(errorCode, description);
+          }
+    - switch:
+        version: 2.1.0
+        title: switch
+        case:
+          - condition: >-
+              $exists(entra.jwt.kid) and
+              $length($trim($string(entra.jwt.kid))) > 0
+            execute:
+              - invoke:
+                  version: 2.3.0
+                  title: invoke-ms-keys
+                  backend-type: detect
+                  header-control:
+                    type: blocklist
+                    values: []
+                  parameter-control:
+                    type: allowlist
+                    values: []
+                  http-version: HTTP/1.1
+                  timeout: 60
+                  verb: keep
+                  chunked-uploads: true
+                  persistent-connection: true
+                  cache-response: time-to-live
+                  cache-ttl: 3600
+                  websocket-upgrade: false
+                  graphql-send-type: detect
+                  target-url: >-
+                    https://login.microsoftonline.com/common/discovery/v2.0/keys
+                  cache-key: $(entra.jwt.kid)
+                  output: jwks
+                  stop-on-error:
+                    - ConnectionError
+              - gatewayscript:
+                  version: 2.0.0
+                  title: gatewayscript-verify-kid
+                  source: |
+                    var kid  = context.get('entra.jwt.kid');
+                    var jwks = context.get('jwks.body');
+                    console.debug('****jwks: ' + jwks);
+
+                    // Normalize body to a parsed object
+                    if (jwks && typeof jwks.toString === 'function' && typeof jwks !== 'object' || Buffer.isBuffer(jwks)) {
+                      jwks = JSON.parse(jwks.toString());
+                    } else if (typeof jwks === 'string') {
+                      jwks = JSON.parse(jwks);
+                    }
+
+                    // Normalize keys to a real array
+                    var keys = jwks && jwks.keys;
+                    console.debug('****keys: ' + JSON.stringify(keys));
+                    if (!Array.isArray(keys)) {
+                      keys = keys ? Array.prototype.slice.call(keys) : [];
+                    }
+
+                    console.debug(' ****jwks type: ' + typeof jwks + ', keys count: ' + keys.length);
+
+                    var k = null;
+                    for (var i = 0; i < keys.length; i++) {
+                      if (keys[i].kid === kid) { k = keys[i]; break; }
+                    }
+
+                    if (!k) {
+                      context.reject('Unauthorized', 'Signing key not found');
+                      context.message.statusCode = '401 Unauthorized';
+                    } else {
+                      var jwk = { kty: k.kty, kid: k.kid, use: 'sig', alg: 'RS256', n: k.n, e: k.e };
+                      context.set('entra.jwk', jwk);
+                      console.debug('****entra.jwk: ' + JSON.stringify(jwk));
+                      
+                      context.set('entra.jwt', 'Bearer '+ context.get('entra.jwt.raw'));
+                    }
+              - jwt-validate:
+                  version: 2.0.0
+                  title: jwt-validate
+                  jwt: entra.jwt
+                  output-claims: decoded.claims
+                  iss-claim: >-
+                    "'^https://(sts\\.windows\\.net/[0-9a-fA-F-]{36}/|login\\.microsoftonline\\.com/[0-9a-fA-F-]{36}/v2\\.0)$'"
+                  jws-jwk: entra.jwk
+    - switch:
+        version: 2.1.0
+        title: switch
+        case:
+          - condition: $not($exists(decoded.claims.scope))
+            execute:
+              - set-variable:
+                  version: 2.0.0
+                  title: set-variable
+                  actions:
+                    - clear: message.headers.authorization
+    - client-identification:
+        version: 2.0.0
+        title: ci-in-preflow
+  catch:
+    - errors:
+        - UnauthorizedError
+      execute:
+        - gatewayscript:
+            version: 2.0.0
+            title: override-client-id-error
+            source: |
+              var tokenIssue = context.get('jwt.parseError');
+              if (tokenIssue) {
+                console.log('**** 401 — token issue: token could not be parsed or client_id is missing from the token ****');
+              } else {
+                console.log('**** 401 — client_id issue: token was parsed and client_id was set on the header, but client-identification check failed (client_id not registered or not valid) ****');
+              }
+              context.message.body.write(JSON.stringify({
+                httpCode: "401",
+                httpMessage: "Unauthorized",
+                moreInformation: "The client_id used in the token is not valid or the token is not valid."
+              }));
+              context.message.header.set('Content-Type', 'application/json');
+              context.message.statusCode = '401 Unauthorized';
